@@ -6,6 +6,9 @@ import json
 import traceback
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
+from random import uniform
+from time import sleep
 from urllib.parse import urljoin
 
 import requests
@@ -15,6 +18,26 @@ from settings import ConnectorSettings
 
 class ObstractsException(Exception):
     pass
+
+
+_REQUEST_TIMEOUT = (5, 30)
+_MAX_ATTEMPTS = 3
+_MAX_RETRY_WAIT = 30
+_RETRYABLE_STATUS = {429, 502, 503, 504}
+
+
+def _retry_delay(response, attempt):
+    retry_after = response.headers.get("Retry-After")
+    if retry_after:
+        try:
+            return max(0, int(retry_after))
+        except ValueError:
+            try:
+                due = parsedate_to_datetime(retry_after)
+                return max(0, (due - datetime.now(UTC)).total_seconds())
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return (2**attempt) + uniform(0, 0.5)
 
 
 class ObstractsConnector:
@@ -46,33 +69,33 @@ class ObstractsConnector:
     def get_posts_after_last(self, feed, work_id):
         feed_id = feed["id"]
         self.helper.log_info("processing Feed(id={id}, title={title})".format_map(feed))
-        feed_state = self._get_state()["feeds"].get(
-            feed_id,
-            dict(
-                latest_post_update_time=(
-                    datetime.now(UTC) - timedelta(days=self.days_to_backfill)
-                ).isoformat()
-            ),
-        )
-        self.current_run_time = datetime.now(UTC).isoformat()
+        run_started = datetime.now(UTC)
+        feed_state = self._get_state()["feeds"].get(feed_id)
+        if feed_state is None:
+            updated_after = (
+                run_started - timedelta(days=self.days_to_backfill)
+            ).isoformat()
+            self.set_feed_state(feed_id, last_updated=updated_after)
+        else:
+            updated_after = feed_state["latest_post_update_time"]
         feed_posts = self.retrieve(
             f"v1/feeds/{feed_id}/posts/",
             "posts",
             params=dict(
-                updated_after=feed_state["latest_post_update_time"],
+                updated_after=updated_after,
                 sort="datetime_added_ascending",
                 job_state="processed",
             ),
         )
         for post in feed_posts:
             self.process_post(feed_id, post, work_id)
+        return run_started.isoformat()
 
     def process_post(self, feed_id, post: dict, work_id):
         post_id = post["id"]
         post_title = post["title"]
         post_name = f"Post(title={repr(post_title)}, id={post_id})"
         self.helper.log_info("Processing " + post_name)
-        post_updated = post["datetime_updated"]
         try:
             objects = self.retrieve(
                 f"v1/feeds/{feed_id}/posts/{post_id}/objects/",
@@ -85,22 +108,46 @@ class ObstractsConnector:
                 objects=objects,
             )
             self.helper.send_stix2_bundle(json.dumps(bundle), work_id=work_id)
-            self.set_feed_state(feed_id, last_updated=post_updated)
-        except Exception:
+        except Exception as error:
             self.helper.log_error("could not process post " + post_name)
+            raise ObstractsException(f"could not process post {post_id}") from error
+
+    def _request_page(self, url, params):
+        for attempt in range(_MAX_ATTEMPTS):
+            try:
+                response = self.session.get(
+                    url, params=params, timeout=_REQUEST_TIMEOUT
+                )
+            except (requests.Timeout, requests.ConnectionError):
+                if attempt == _MAX_ATTEMPTS - 1:
+                    raise
+                sleep((2**attempt) + uniform(0, 0.5))
+                continue
+
+            if (
+                response.status_code not in _RETRYABLE_STATUS
+                or attempt == _MAX_ATTEMPTS - 1
+            ):
+                response.raise_for_status()
+                return response
+            delay = _retry_delay(response, attempt)
+            if delay > _MAX_RETRY_WAIT:
+                response.raise_for_status()
+            sleep(delay)
 
     def retrieve(self, path, list_key, params: dict = None):
-        params = params or {}
-        params.update(page=1, page_size=200)
+        params = {**(params or {}), "page": 1, "page_size": 200}
         objects: list[dict] = []
         total_results_count = 9_000
         while len(objects) < total_results_count:
-            resp = self.session.get(urljoin(self.base_url, path), params=params)
-            resp.raise_for_status()
-            params.update(page=params["page"] + 1)
+            resp = self._request_page(urljoin(self.base_url, path), params.copy())
             data = resp.json()
             total_results_count = data["total_results_count"]
-            objects.extend(data[list_key])
+            page = data[list_key]
+            if not page and len(objects) < total_results_count:
+                raise ObstractsException(f"incomplete pagination for {path}")
+            objects.extend(page)
+            params["page"] += 1
         self.helper.log_info(
             f"found {len(objects)} {list_key} at {path} with filters: {params}"
         )
@@ -120,8 +167,8 @@ class ObstractsConnector:
                 self.helper.log_info(
                     f"processing Feed(id={feed_id}, title={feed_title})"
                 )
-                self.get_posts_after_last(feed, work_id)
-                self.set_feed_state(feed_id, last_updated=self.current_run_time)
+                completed_watermark = self.get_posts_after_last(feed, work_id)
+                self.set_feed_state(feed_id, last_updated=completed_watermark)
         self.set_feed_state(None, None)
 
     @contextmanager
