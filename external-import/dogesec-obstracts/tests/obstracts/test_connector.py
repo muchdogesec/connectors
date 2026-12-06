@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, call
 
 import freezegun
 import pytest
+import requests
 from obstracts import ObstractsConnector, ObstractsException
 from pytest_mock import MockerFixture
 
@@ -211,8 +212,8 @@ def test_process_post_failure(
 
     mock_session.get.side_effect = Exception("API Error")
 
-    # Should not raise, but log error
-    connector.process_post("feed-1", post, "work-id")
+    with pytest.raises(ObstractsException, match="could not process post post-1"):
+        connector.process_post("feed-1", post, "work-id")
 
     connector.helper.log_error.assert_called_once_with(
         "could not process post Post(title='Test Post', id=post-1)"
@@ -391,5 +392,58 @@ def test_retrieve_with_params(
     # Verify custom param was passed
     call_params = mock_session.get.call_args[1]["params"]
     assert call_params["custom_param"] == "value"
-    assert call_params["page"] == 2
+    assert call_params["page"] == 1
     assert call_params["page_size"] == 200
+
+
+def test_paced_request_retries_429_and_honors_retry_after(
+    mocker, mock_session, connector
+):
+    slow_down = requests.Response()
+    slow_down.status_code = 429
+    slow_down.headers["Retry-After"] = "4"
+    ready = requests.Response()
+    ready.status_code = 200
+    mock_session.get.side_effect = [slow_down, ready]
+    wait = mocker.patch("obstracts.sleep")
+    assert connector._request_page("https://example.test", {}) is ready
+    wait.assert_called_once_with(4)
+    assert mock_session.get.call_args_list == [
+        call("https://example.test", params={}, timeout=(5, 30)),
+        call("https://example.test", params={}, timeout=(5, 30)),
+    ]
+
+
+def test_long_retry_after_defers_instead_of_retrying_early(
+    mocker, mock_session, connector
+):
+    response = requests.Response()
+    response.status_code = 429
+    response.headers["Retry-After"] = "120"
+    mock_session.get.return_value = response
+    wait = mocker.patch("obstracts.sleep")
+    with pytest.raises(requests.HTTPError):
+        connector._request_page("https://example.test", {})
+    mock_session.get.assert_called_once()
+    wait.assert_not_called()
+
+
+def test_failed_feed_delivery_does_not_advance_checkpoint(mocker, connector):
+    feed = {"id": "feed-1", "title": "Feed One"}
+    connector.helper.get_state.return_value = {
+        "feeds": {"feed-1": {"latest_post_update_time": "2026-02-17T15:24:00Z"}}
+    }
+    mocker.patch.object(connector, "list_feeds", return_value=[feed])
+    mocker.patch.object(
+        connector, "retrieve", return_value=[{"id": "one"}, {"id": "two"}]
+    )
+    process = mocker.patch.object(
+        connector, "process_post", side_effect=[None, ObstractsException("try again")]
+    )
+    state = mocker.patch.object(connector, "set_feed_state")
+
+    connector.run_once()
+
+    assert process.call_count == 2
+    state.assert_called_once_with(None, None)
+    assert connector.helper.api.work.to_processed.call_args_list[0].kwargs["in_error"]
