@@ -202,5 +202,4 @@ Navigate to `Data` → `Ingestion` → `Connectors` → `CyberThreatExchange` to
 ### Support
 
 - **OpenCTI Support**: For general connector installation help
-- **dogesec Community Forum**: [community.dogesec.com](https://community.dogesec.com/) (recommended)
 - **dogesec Support Portal**: [support.dogesec.com](https://support.dogesec.com/) (requires plan with email support)

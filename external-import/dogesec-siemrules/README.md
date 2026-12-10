@@ -53,5 +53,4 @@ You should contact OpenCTI if you are new to installing Connectors and need supp
 
 If you run into issues when installing this Connector, you can reach the dogesec team as follows:
 
-* [dogesec Community Forum](https://community.dogesec.com/) (recommended)
 * [dogesec Support Portal](https://support.dogesec.com/) (requires a plan with email support)
